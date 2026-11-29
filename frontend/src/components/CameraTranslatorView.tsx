@@ -36,7 +36,12 @@ const DEMO_PRESETS: Array<{ id: DemoPreset; label: string }> = [
   { id: 'V', label: 'Letra V' },
 ];
 
-const API_URL = (import.meta.env.VITE_LIBRAS_API_URL || '').replace(/\/$/, '');
+// Em desenvolvimento local, o backend padrao fica na porta 8000.
+// Em producao, a URL precisa ser configurada explicitamente.
+const API_URL = (
+  import.meta.env.VITE_LIBRAS_API_URL ||
+  (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '')
+).replace(/\/$/, '');
 // Modo antigo (envia foto JPEG): mais lento, usado só se a API não aceitar pontos.
 const IMAGE_INTERVAL_MS = 250;
 // Modo novo: envia só os pontos das mãos ~12x por segundo (igual à coleta).
