@@ -1,8 +1,24 @@
-node_modules/
-build/
-dist/
-coverage/
-.DS_Store
-*.log
-.env*
-!.env.example
+# Ambientes locais e arquivos gerados
+.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/*.pyc
+**/node_modules/
+**/dist/
+**/build/
+**/dev-dist/
+**/*.log
+**/.DS_Store
+
+# Configuracoes privadas (preservar .env.example)
+**/.env
+**/.env.local
+**/.env.*.local
+!**/.env.example
+
+# Treinamentos e artefatos locais (nunca publicar automaticamente)
+backend/sequencias/
+backend/dados.csv
+backend/modelo_*.pkl
+backend/modelo_sequencias_info.json
+backend/hand_landmarker.task
