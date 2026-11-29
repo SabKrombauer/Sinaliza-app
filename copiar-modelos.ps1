@@ -1,5 +1,6 @@
 param(
-    [string]$Origem = (Join-Path $PSScriptRoot "..\DuoManos-git")
+    [string]$Origem = (Join-Path $PSScriptRoot "..\DuoManos-git"),
+    [switch]$IncluirGravacoes
 )
 $ErrorActionPreference = "Stop"
 $destino = Join-Path $PSScriptRoot "backend"
@@ -16,4 +17,16 @@ foreach ($nome in $nomes) {
         Write-Host "Nao encontrado na origem (ignorado): $nome"
     }
 }
-Write-Host "Concluido. Nao copiamos a pasta sequencias/ nem publicamos modelos no GitHub."
+if ($IncluirGravacoes) {
+    $sequencias = Join-Path $Origem "sequencias"
+    if (Test-Path $sequencias -PathType Container) {
+        Copy-Item -LiteralPath $sequencias -Destination $destino -Recurse -Force
+        Write-Host "Copiadas as gravacoes de sequencias para backend/sequencias (somente local)."
+    }
+    $dados = Join-Path $Origem "dados.csv"
+    if (Test-Path $dados -PathType Leaf) {
+        Copy-Item -LiteralPath $dados -Destination (Join-Path $destino "dados.csv") -Force
+        Write-Host "Copiado dados.csv (somente local)."
+    }
+}
+Write-Host "Concluido. Modelos e gravacoes nao foram publicados no GitHub."
