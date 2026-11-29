@@ -41,16 +41,33 @@ Abra o terminal PowerShell **na raiz deste repositório**.
    continuam ignorados pelo Git, para não publicar dados das pessoas
    gravadas sem autorização.
 
-3. Inicie tudo:
+3. **Para ativar as melhorias do modelo temporal v2**, copie as gravacoes
+   para a nova pasta (as gravacoes continuam apenas no seu computador).
+   Se estiver fazendo o primeiro setup, execute:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\copiar-modelos.ps1 -IncluirGravacoes
+   cd backend
+   & "..\.venv\Scripts\python.exe" treinar_sequencias.py
+   cd ..
+   ```
+
+   O treinamento cria `backend/modelo_sequencias.pkl` com `versao: 2`.
+   Se estiver apenas testando um Sinaliza sem dados de treino, esta etapa
+   depende de receber as gravacoes de forma privada e com autorizacao.
+
+4. Inicie tudo:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\iniciar.ps1
    ```
 
-4. Abra http://localhost:3000 no navegador. A câmera usa a API em
+5. Abra http://localhost:3000 no navegador. A câmera usa a API em
    http://127.0.0.1:8000; confira http://127.0.0.1:8000/saude.
+   Para a integracao v2, confirme no JSON:
+   `"aceita_pontos": true` e `"temporal_versao": 2`.
 
-5. Encerre cada servidor com `Ctrl+C` na respectiva janela.
+6. Encerre cada servidor com `Ctrl+C` na respectiva janela.
 
 ## Modelos de IA
 
@@ -71,6 +88,26 @@ sem consentimento**.
 
 Se quiser continuar o treinamento, consulte
 [`backend/SEQUENCIAS_LIBRAS.md`](backend/SEQUENCIAS_LIBRAS.md).
+
+## Melhorias de reconhecimento (v2)
+
+As melhorias integradas incluem:
+
+- `POST /reconhecer_pontos`: o navegador manda pontos do MediaPipe, evitando
+  decodificar cada frame na API; há fallback para `POST /reconhecer` por imagem.
+- Acompanhamento de ate duas maos, reducao da confianca minima de deteccao,
+  ordenacao espacial das maos e preenchimento de lacunas curtas.
+- Inicio da classificacao temporal apos aproximadamente 1 segundo de historico,
+  sujeito a desempenho do equipamento e a qualidade da amostra.
+- Controle de confianca minima na tela da câmera (valor inicial de 50%) e
+  confirmacao por votacao das ultimas leituras.
+- Nova rotina `backend/treinar_sequencias.py`, com preprocessamento comum ao
+  reconhecimento temporal e modelo ExtraTrees, que **precisa ser treinado
+  localmente** para ativar a versao 2.
+
+O modelo precisa de gravacoes reais e ainda pode confundir palavras: os
+resultados de validacao com uma mesma pessoa nao garantem uso em outras pessoas.
+Ajustar confianca para baixo aumenta tambem o risco de falsos positivos.
 
 ## Limitações atuais
 
