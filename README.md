@@ -35,6 +35,12 @@ Abra o terminal PowerShell **na raiz deste repositório**.
    Por padrão o script procura a pasta `..\DuoManos-git`. Para outro lugar:
    `powershell -ExecutionPolicy Bypass -File .\copiar-modelos.ps1 -Origem "C:\caminho\DuoManos-git"`.
 
+   Se quiser reunir **também os dados de coleta apenas no seu computador**,
+   use `powershell -ExecutionPolicy Bypass -File .\copiar-modelos.ps1 -IncluirGravacoes`.
+   Os arquivos ficam em `backend/sequencias/` e `backend/dados.csv` e
+   continuam ignorados pelo Git, para não publicar dados das pessoas
+   gravadas sem autorização.
+
 3. Inicie tudo:
 
    ```powershell
