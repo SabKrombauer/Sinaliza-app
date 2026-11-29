@@ -21,6 +21,7 @@ import {
   type LandmarkPoint,
 } from '../utils/librasClassifier';
 import { LiveSignGate } from '../utils/liveSignGate';
+import { referenceCrop, toPythonHands } from '../utils/pythonHands';
 
 type DemoPreset = 'ola' | 'tudo-bem' | 'amor' | 'obrigado' | 'nao' | 'sim' | 'L' | 'V';
 
@@ -36,17 +37,41 @@ const DEMO_PRESETS: Array<{ id: DemoPreset; label: string }> = [
 ];
 
 const API_URL = (import.meta.env.VITE_LIBRAS_API_URL || '').replace(/\/$/, '');
-const API_INTERVAL_MS = 250;
-const API_CONFIDENCE_THRESHOLD = 0.72;
+// Modo antigo (envia foto JPEG): mais lento, usado só se a API não aceitar pontos.
+const IMAGE_INTERVAL_MS = 250;
+// Modo novo: envia só os pontos das mãos ~12x por segundo (igual à coleta).
+const POINTS_INTERVAL_MS = 80;
+// Com vários sinais o modelo costuma acertar com 55–75%; 72% descartava metade.
+const DEFAULT_CONFIDENCE = 0.5;
+const CONFIDENCE_STORAGE_KEY = 'sinaliza.confiancaMinima';
+// Mesma versão do pacote @mediapipe/tasks-vision instalado (antes: 0.10.14).
+const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm';
+const HAND_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+type Candidate = { sinal: string; confianca: number };
 
 type PredictionResponse = {
   sinal: string | null;
   confianca: number;
+  candidato?: Candidate | null;
+  top?: Candidate[];
   maos_detectadas: number;
   modo?: 'estatico' | 'sequencia';
   temporal_disponivel?: boolean;
+  temporal_versao?: number | null;
   progresso_temporal?: number;
 };
+
+function loadConfidence(): number {
+  try {
+    const value = Number(window.localStorage.getItem(CONFIDENCE_STORAGE_KEY));
+    if (value >= 0.2 && value <= 0.95) return value;
+  } catch {
+    // armazenamento indisponível: usa o padrão
+  }
+  return DEFAULT_CONFIDENCE;
+}
 
 const HAND_CONNECTIONS: Array<[number, number]> = [
   [0, 1], [1, 2], [2, 3], [3, 4],
@@ -103,8 +128,21 @@ export const CameraTranslatorView: React.FC = () => {
   const wristHistoryRef = useRef<LandmarkPoint[]>([]);
   const rafRef = useRef<number>(0);
   const requestInFlightRef = useRef(false);
-  const liveGateRef = useRef(new LiveSignGate(2, API_CONFIDENCE_THRESHOLD));
+  const [minConfidence, setMinConfidence] = useState<number>(loadConfidence);
+  const minConfidenceRef = useRef(minConfidence);
+  const liveGateRef = useRef(new LiveSignGate(2, minConfidence));
+  const resetTemporalRef = useRef(false);
   const cameraSessionRef = useRef(0);
+
+  useEffect(() => {
+    minConfidenceRef.current = minConfidence;
+    liveGateRef.current.setConfidenceMin(minConfidence);
+    try {
+      window.localStorage.setItem(CONFIDENCE_STORAGE_KEY, String(minConfidence));
+    } catch {
+      // sem armazenamento: o valor vale só nesta sessão
+    }
+  }, [minConfidence]);
 
   const [mode, setMode] = useState<'idle' | 'camera' | 'demo'>('idle');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
@@ -190,30 +228,27 @@ export const CameraTranslatorView: React.FC = () => {
 
       // Lazy-load MediaPipe HandLandmarker
       const { FilesetResolver, HandLandmarker } = await import('@mediapipe/tasks-vision');
-      const vision = await FilesetResolver.forVisionTasks(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
-      );
+      const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+      // Rastreamento contínuo (VIDEO) com limiares padrão: a segunda mão some
+      // bem menos do que na detecção foto a foto que o Python fazia.
+      const handOptions = {
+        runningMode: 'VIDEO' as const,
+        numHands: 2,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      };
 
       let handLandmarker: HandLandmarkerType;
       try {
         handLandmarker = await HandLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath:
-              'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-            delegate: 'GPU',
-          },
-          runningMode: 'VIDEO',
-          numHands: 2,
+          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'GPU' },
+          ...handOptions,
         });
       } catch {
         handLandmarker = await HandLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath:
-              'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-            delegate: 'CPU',
-          },
-          runningMode: 'VIDEO',
-          numHands: 2,
+          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'CPU' },
+          ...handOptions,
         });
       }
 
@@ -227,90 +262,149 @@ export const CameraTranslatorView: React.FC = () => {
       const session = cameraSessionRef.current;
       // Evita misturar movimentos de cameras/navegadores distintos no Python.
       const pythonSessionId = `cam-${session}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      let analysisIntervalMs = API_INTERVAL_MS;
+      let analysisIntervalMs = IMAGE_INTERVAL_MS;
+
+      // A API nova aceita os pontos já calculados pelo navegador: sem foto,
+      // sem MediaPipe duplicado no Python, resposta em poucos milissegundos.
+      let usePoints = false;
+      if (API_URL) {
+        try {
+          const health = await fetch(`${API_URL}/saude`, { signal: AbortSignal.timeout(3000) });
+          const info = await health.json();
+          usePoints = Boolean(info?.aceita_pontos);
+        } catch {
+          usePoints = false;
+        }
+      }
+
+      const handlePrediction = (prediction: PredictionResponse) => {
+        if (session !== cameraSessionRef.current) return;
+        // Somente a API com modelo temporal solicita capturas mais frequentes.
+        analysisIntervalMs = prediction.temporal_disponivel ? 110 : IMAGE_INTERVAL_MS;
+        const etapa = prediction.modo === 'sequencia'
+          ? 'Movimento reconhecido'
+          : prediction.temporal_disponivel
+            ? `Analisando movimento (${prediction.progresso_temporal ?? 0}/24)`
+            : 'Modelo estático';
+        const aviso = prediction.temporal_versao === 1
+          ? ' · modelo de movimento antigo: rode treinar_sequencias.py'
+          : '';
+        setCameraStatus(
+          `Câmera ativa · ${prediction.maos_detectadas} mão(s) detectada(s) · ${etapa}${aviso}`
+        );
+
+        // Melhor palpite do modelo, mesmo abaixo do limiar (diagnóstico).
+        const candidate: Candidate | null = prediction.candidato
+          ?? (prediction.sinal ? { sinal: prediction.sinal, confianca: prediction.confianca } : null);
+        const threshold = minConfidenceRef.current;
+        if (!candidate || candidate.sinal.toLowerCase() === 'desconhecido') {
+          setLiveCandidate(null);
+          liveGateRef.current.push(null, 0);
+          setCameraError(null);
+          return;
+        }
+        const outros = (prediction.top ?? [])
+          .filter((item) => item.sinal !== candidate.sinal)
+          .slice(0, 2)
+          .map((item) => `${item.sinal.toUpperCase()} ${Math.round(item.confianca * 100)}%`)
+          .join(', ');
+        const accepted = candidate.confianca >= threshold;
+        const base = prediction.modo === 'sequencia' || prediction.candidato?.sinal !== prediction.sinal
+          ? 'sequência de movimentos'
+          : 'modelo estático do DuoManos';
+        setLiveCandidate({
+          signId: candidate.sinal.toLowerCase(),
+          label: candidate.sinal.toUpperCase(),
+          gloss: candidate.sinal.toUpperCase(),
+          confidence: candidate.confianca,
+          handshapeHint: `${accepted ? 'Previsão' : 'Abaixo do limiar'} · ${base}`
+            + (outros ? ` · outras opções: ${outros}` : ''),
+        });
+
+        const confirmed = liveGateRef.current.push(candidate.sinal, candidate.confianca);
+        if (confirmed) {
+          // A janela de movimento recomeça: o sinal anterior não "vaza" para o próximo.
+          resetTemporalRef.current = true;
+          setCaptions((prev) => [
+            ...prev,
+            { id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: confirmed, timestamp: Date.now() },
+          ].slice(-16));
+        }
+        setCameraError(null);
+      };
+
+      const reportConnectionError = () => {
+        if (session === cameraSessionRef.current) {
+          setCameraError('Não foi possível conectar à API Python. Confira o endereço, CORS e a rede.');
+          setCameraStatus('Conexão com o modelo indisponível');
+        }
+      };
+
+      const analyzePoints = async (
+        result: { landmarks?: LandmarkPoint[][]; handedness?: Array<Array<{ categoryName?: string }>> },
+        video: HTMLVideoElement
+      ) => {
+        if (requestInFlightRef.current || !API_URL) return;
+        requestInFlightRef.current = true;
+        try {
+          const reiniciar = resetTemporalRef.current;
+          resetTemporalRef.current = false;
+          const response = await fetch(`${API_URL}/reconhecer_pontos`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessao: pythonSessionId,
+              reiniciar,
+              // Envia também leituras SEM mãos: o modelo de movimento precisa delas.
+              maos: toPythonHands(
+                (result.landmarks ?? []) as LandmarkPoint[][],
+                result.handedness,
+                video.videoWidth,
+                video.videoHeight
+              ),
+            }),
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          handlePrediction(await response.json());
+        } catch {
+          reportConnectionError();
+        } finally {
+          requestInFlightRef.current = false;
+        }
+      };
+
       const analyzeWithPython = async (video: HTMLVideoElement) => {
         if (requestInFlightRef.current || !API_URL) return;
         requestInFlightRef.current = true;
         try {
+          // Recorte central 4:3, mesma proporção da webcam usada na coleta.
+          const crop = referenceCrop(video.videoWidth, video.videoHeight);
           const frame = document.createElement('canvas');
-          frame.width = 480;
-          frame.height = Math.max(1, Math.round(480 * video.videoHeight / video.videoWidth));
+          frame.width = 640;
+          frame.height = Math.max(1, Math.round(640 * crop.sh / crop.sw));
           const ctx = frame.getContext('2d');
           if (!ctx) return;
           // Envie o frame sem espelhar: o Python aplica o mesmo flip usado na coleta.
-          ctx.drawImage(video, 0, 0, frame.width, frame.height);
+          ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, frame.width, frame.height);
           const blob = await new Promise<Blob | null>((resolve) =>
-            frame.toBlob(resolve, 'image/jpeg', 0.6)
+            frame.toBlob(resolve, 'image/jpeg', 0.8)
           );
           if (!blob) return;
           const payload = new FormData();
           payload.append('imagem', blob, 'frame.jpg');
           payload.append('sessao', pythonSessionId);
+          if (resetTemporalRef.current) {
+            payload.append('reiniciar', 'true');
+            resetTemporalRef.current = false;
+          }
           const response = await fetch(`${API_URL}/reconhecer`, {
             method: 'POST',
             body: payload,
           });
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const prediction: PredictionResponse = await response.json();
-          if (session !== cameraSessionRef.current) return;
-          // Somente a API com modelo temporal solicita capturas mais frequentes.
-          analysisIntervalMs = prediction.temporal_disponivel ? 110 : API_INTERVAL_MS;
-          const etapa = prediction.modo === 'sequencia'
-            ? 'Movimento reconhecido'
-            : prediction.temporal_disponivel
-              ? `Analisando movimento (${prediction.progresso_temporal ?? 0}/24)`
-              : 'Modelo estático';
-          setCameraStatus(
-            `Câmera ativa · ${prediction.maos_detectadas} mão(s) detectada(s) · ${etapa}`
-          );
-
-          // Mostra a previsão mesmo abaixo do limiar: ajuda a diagnosticar
-          // sinais que não foram bem aprendidos, como os movimentos de "OI".
-          const accepted = prediction.sinal && prediction.confianca >= API_CONFIDENCE_THRESHOLD;
-          if (!accepted) {
-            setLiveCandidate(
-              prediction.sinal
-                ? {
-                    signId: prediction.sinal.toLowerCase(),
-                    label: prediction.sinal.toUpperCase(),
-                    gloss: prediction.sinal.toUpperCase(),
-                    confidence: prediction.confianca,
-                    handshapeHint: prediction.modo === 'sequencia'
-                      ? 'Movimento detectado, ainda abaixo do limiar de confiança'
-                      : 'Previsão ainda abaixo do limiar para adicionar texto',
-                  }
-                : null
-            );
-            liveGateRef.current.push(null, 0);
-            setCameraError(null);
-            return;
-          }
-          const classification: ClassificationResult = {
-            signId: prediction.sinal.toLowerCase(),
-            label: prediction.sinal.toUpperCase(),
-            gloss: prediction.sinal.toUpperCase(),
-            confidence: prediction.confianca,
-            handshapeHint: prediction.modo === 'sequencia'
-              ? 'Sinal interpretado a partir da sequência de movimentos'
-              : 'Previsão do modelo estático do DuoManos',
-          };
-          setLiveCandidate(classification);
-          const confirmed = liveGateRef.current.push(classification.label, prediction.confianca);
-          if (confirmed) {
-            // Uma repeticao real, com pausa entre sinais, pode ser escrita novamente.
-            // A funcao de demonstracao deduplica palavras consecutivas, por isso
-            // usamos um registro separado para o modelo real.
-            setCaptions((prev) => [
-              ...prev,
-              { id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: confirmed, timestamp: Date.now() },
-            ].slice(-16));
-          }
-          setCameraError(null);
-        } catch (error) {
-          if (session === cameraSessionRef.current) {
-            setCameraError('Não foi possível conectar à API Python. Confira o endereço, CORS e a rede.');
-            setCameraStatus('Conexão com o modelo indisponível');
-          }
+          handlePrediction(await response.json());
+        } catch {
+          reportConnectionError();
         } finally {
           requestInFlightRef.current = false;
         }
@@ -364,9 +458,11 @@ export const CameraTranslatorView: React.FC = () => {
             }
           }
           const now = performance.now();
-          if (API_URL && now - lastRequestAt >= analysisIntervalMs && !requestInFlightRef.current) {
+          const interval = usePoints ? POINTS_INTERVAL_MS : analysisIntervalMs;
+          if (API_URL && now - lastRequestAt >= interval && !requestInFlightRef.current) {
             lastRequestAt = now;
-            void analyzeWithPython(video);
+            if (usePoints) void analyzePoints(result, video);
+            else void analyzeWithPython(video);
           }
         }
 
@@ -626,7 +722,24 @@ export const CameraTranslatorView: React.FC = () => {
               </button>
             </div>
 
-            <div className="flex items-center gap-3 text-xs text-slate-300">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+              <label
+                className="inline-flex items-center gap-2"
+                title="Abaixe se os sinais certos não viram texto; aumente se aparecem palavras erradas."
+              >
+                <span>Confiança mínima</span>
+                <input
+                  type="range"
+                  min={30}
+                  max={90}
+                  step={5}
+                  value={Math.round(minConfidence * 100)}
+                  onChange={(e) => setMinConfidence(Number(e.target.value) / 100)}
+                  aria-label="Confiança mínima para o sinal virar texto"
+                  className="w-24 accent-blue-500"
+                />
+                <span className="w-9 font-mono text-white">{Math.round(minConfidence * 100)}%</span>
+              </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="checkbox"

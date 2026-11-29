@@ -66,5 +66,62 @@ class TesteReconhecedorTemporal(unittest.TestCase):
         self.assertEqual(progresso, 0)
 
 
+class ModeloV2Falso(ModeloFalso):
+    n_jobs = -1
+
+
+def mao(x, y=0.5, lado_slot=0):
+    pontos = np.zeros(132, dtype=np.float32)
+    inicio = 66 * lado_slot
+    pontos[inicio:inicio + 63] = np.linspace(-1, 1, 63)
+    pontos[inicio + 63] = x
+    pontos[inicio + 64] = y
+    pontos[inicio + 65] = 1.0
+    return pontos
+
+
+class TesteVersao2(unittest.TestCase):
+    def test_modelo_v2_reconhece_com_um_segundo(self):
+        reconhecedor = ReconhecedorTemporal({"versao": 2, "modelo": ModeloV2Falso()})
+        self.assertEqual(reconhecedor.modelo.n_jobs, 1)
+        resultado = None
+        for i in range(13):  # ~1 s a 12 FPS
+            with patch("reconhecedor_temporal.time.monotonic", return_value=100 + i / 12):
+                resultado, _ = reconhecedor.adicionar("cam", mao(0.4 + 0.02 * i))
+        self.assertEqual(resultado["sinal"], "oi")
+
+    def test_rotulo_trocado_nao_muda_entrada(self):
+        entradas = []
+        for slot in (0, 1):
+            modelo = ModeloV2Falso()
+            reconhecedor = ReconhecedorTemporal({"versao": 2, "modelo": modelo})
+            for i in range(26):
+                with patch("reconhecedor_temporal.time.monotonic", return_value=100 + i / 12):
+                    reconhecedor.adicionar("cam", mao(0.4 + 0.02 * i, lado_slot=slot))
+            entradas.append(modelo.ultima_entrada)
+        np.testing.assert_allclose(entradas[0], entradas[1])
+
+    def test_mao_que_pisca_e_preenchida(self):
+        modelo = ModeloV2Falso()
+        reconhecedor = ReconhecedorTemporal({"versao": 2, "modelo": modelo})
+        for i in range(26):
+            pontos = mao(0.4 + 0.02 * i) if i % 3 else np.zeros(132, dtype=np.float32)
+            with patch("reconhecedor_temporal.time.monotonic", return_value=100 + i / 12):
+                reconhecedor.adicionar("cam", pontos)
+        quadros = modelo.ultima_entrada.reshape(24, 264)[:, :132]
+        self.assertTrue(np.all(quadros[2:, 65] == 1.0))
+
+    def test_reiniciar_limpa_janela(self):
+        reconhecedor = ReconhecedorTemporal({"versao": 2, "modelo": ModeloV2Falso()})
+        for i in range(20):
+            with patch("reconhecedor_temporal.time.monotonic", return_value=100 + i / 12):
+                reconhecedor.adicionar("cam", mao(0.4 + 0.02 * i))
+        reconhecedor.reiniciar("cam")
+        with patch("reconhecedor_temporal.time.monotonic", return_value=102):
+            resultado, progresso = reconhecedor.adicionar("cam", mao(0.5))
+        self.assertIsNone(resultado)
+        self.assertEqual(progresso, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

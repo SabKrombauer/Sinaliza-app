@@ -25,13 +25,23 @@ FPS_COLETA = 12
 FEATURES = 132  # duas maos: (21*3 relativos + pulso XY absoluto + presente) * 2
 
 
-def extrair_pontos(resultado):
-    """Mantem ordem Left/Right como coleta_libras.py, agora incluindo pulso XY."""
+def pontos_de_maos(maos):
+    """maos: lista de (lado "Left"/"Right", array 21x3 em coordenadas normalizadas).
+
+    Usado tanto pelo MediaPipe do Python quanto pelos pontos enviados pelo
+    navegador (POST /reconhecer_pontos). A ordem final das maos e refeita em
+    preprocessamento.canonicalizar_quadro, entao um rotulo trocado nao quebra.
+    """
     saida = np.zeros((2, 66), dtype=np.float32)
-    for idx, mao in enumerate(resultado.hand_landmarks):
-        lado = resultado.handedness[idx][0].category_name
+    usados = set()
+    for lado, pts in maos:
+        pts = np.asarray(pts, dtype=np.float32).reshape(21, 3)
         slot = 0 if lado == "Left" else 1
-        pts = np.asarray([[p.x, p.y, p.z] for p in mao], dtype=np.float32)
+        if slot in usados:  # o MediaPipe deu o mesmo lado para as duas maos
+            slot = 1 - slot
+        if slot in usados:
+            continue
+        usados.add(slot)
         pulso = pts[0, :2].copy()
         relativo = pts - pts[0]
         escala = float(np.max(np.abs(relativo)))
@@ -41,6 +51,15 @@ def extrair_pontos(resultado):
         saida[slot, 63:65] = pulso
         saida[slot, 65] = 1.0
     return saida.flatten()
+
+
+def extrair_pontos(resultado):
+    """Mantem ordem Left/Right como coleta_libras.py, incluindo pulso XY."""
+    maos = []
+    for idx, mao in enumerate(resultado.hand_landmarks):
+        lado = resultado.handedness[idx][0].category_name
+        maos.append((lado, [[p.x, p.y, p.z] for p in mao]))
+    return pontos_de_maos(maos)
 
 
 def main():
@@ -61,9 +80,11 @@ def main():
 
     options = vision.HandLandmarkerOptions(
         base_options=python.BaseOptions(model_asset_buffer=MODEL_PATH.read_bytes()),
+        running_mode=vision.RunningMode.VIDEO,  # rastreia entre quadros: menos "piscadas"
         num_hands=2,
-        min_hand_detection_confidence=0.7,
-        min_hand_presence_confidence=0.7,
+        min_hand_detection_confidence=0.5,
+        min_hand_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
     )
     camera = cv2.VideoCapture(0)
     if not camera.isOpened():
@@ -81,7 +102,10 @@ def main():
                 break
             frame = cv2.flip(frame, 1)  # igual ao pre-processamento atual
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            resultado = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+            resultado = detector.detect_for_video(
+                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
+                int(time.monotonic() * 1000),
+            )
             pontos = extrair_pontos(resultado)
 
             agora = time.monotonic()
@@ -100,7 +124,8 @@ def main():
                         print("Poucas maos detectadas; amostra descartada")
                     gravando = False
 
-            texto = f"{rotulo} | salvas: {total} | ESPACO=gravar Q=sair"
+            maos = int(pontos[65] + pontos[131])
+            texto = f"{rotulo} | salvas: {total} | maos: {maos} | ESPACO=gravar Q=sair"
             cv2.putText(frame, texto, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
             if gravando:
                 cv2.putText(frame, f"GRAVANDO {len(frames)}/{STEPS}", (10, 65),

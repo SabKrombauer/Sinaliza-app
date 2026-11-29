@@ -104,3 +104,52 @@ No Sinaliza, atualize o projeto para a branch do **mesmo nome** e mantenha
   pessoas diferentes, sinais de rejeicao/nenhum sinal e validacao real.
 - A API e apenas para uso local: nao exponha a internet.
 - As gravacoes brutas ficam em `sequencias/`, fora do controle de versao.
+
+
+## Melhorias de precisão e velocidade (novembro/2026)
+
+Problemas encontrados: sinais demorando, texto que não aparecia abaixo de
+72–78% e a segunda mão sumindo.
+
+**O que mudou**
+
+- **Pontos em vez de fotos.** O navegador já roda o MediaPipe; agora envia só
+  os 21 pontos de cada mão para `POST /reconhecer_pontos` (~12x por segundo).
+  Antes cada leitura era um JPEG, o Python rodava o MediaPipe de novo, foto a
+  foto, sem rastreamento — lento e perdia mãos. Se a API for antiga, o
+  Sinaliza volta sozinho para o envio de fotos.
+- **Duas mãos mais estáveis.** Limiar de detecção 0.7 → 0.5 (padrão do
+  MediaPipe) e rastreamento contínuo. Nas gravações de `banana` e
+  `trabalhar`, as duas mãos só apareciam juntas em ~35% dos quadros.
+- **Mãos em ordem fixa.** O MediaPipe às vezes troca o rótulo Left/Right da
+  mesma mão; o modelo via isso como outro sinal. A ordem agora não depende do
+  rótulo, e falhas curtas de detecção (até ~0,3 s) são preenchidas.
+- **Reconhece antes.** O modelo novo começa a prever com ~1 s de movimento
+  (antes esperava 2 s completos).
+- **Limiar realista e ajustável.** Com 15 sinais o modelo costuma acertar com
+  55–75% de confiança; o limiar antigo (78% no Python + 72% no app) jogava
+  fora cerca de metade dos acertos. Agora o padrão é **50%**, com votação
+  (2 das últimas 4 leituras) e um controle **"Confiança mínima"** na tela.
+  Abaixe se os sinais certos não viram texto; aumente se aparecem palavras
+  erradas.
+- **Proporção da imagem.** O navegador pede vídeo 16:9 e a coleta em Python
+  usa 4:3; os pontos agora são convertidos para 4:3 antes da análise.
+- **Treino.** `treinar_sequencias.py` usa ExtraTrees com aumento de dados e
+  inclui sinais com 6+ gravações (`e`, `i`, `l`, `m`, `y`, `prazer em
+  conhecer você` estavam ficando de fora). Validação cruzada: ~90% → ~99%
+  (mesma pessoa; valide com outras pessoas).
+- Previsão ~35 ms mais rápida por leitura (`n_jobs=1`) e uma chamada ao
+  modelo estático em vez de duas.
+
+**Para aplicar**
+
+1. Na pasta `DuoManos-git`: `python treinar_sequencias.py` (gera o modelo
+   novo; leva segundos).
+2. Reinicie a API. Em `http://127.0.0.1:8000/saude` deve aparecer
+   `"temporal_versao": 2` e `"aceita_pontos": true`.
+3. Reinicie o Sinaliza (`npm run dev`) e recarregue a página.
+
+**Para melhorar mais:** grave a classe `desconhecido` (mãos paradas, coçando
+o rosto, gestos aleatórios) com `coletar_sequencias.py` e mais gravações de
+outras pessoas. A coleta agora também usa rastreamento contínuo e mostra
+quantas mãos estão sendo vistas.
