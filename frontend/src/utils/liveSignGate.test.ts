@@ -26,3 +26,17 @@ test('previsoes com confianca baixa nao viram texto', () => {
   assert.equal(gate.push('oi', 0.4), null);
   assert.equal(gate.push('oi', 0.4), null);
 });
+
+test('uma leitura duvidosa no meio nao zera a confirmacao', () => {
+  const gate = new LiveSignGate(2, 0.5);
+  assert.equal(gate.push('oi', 0.8, 1000), null);
+  assert.equal(gate.push('oi', 0.42, 1100), null);
+  assert.equal(gate.push('oi', 0.66, 1200), 'OI');
+});
+
+test('limiar pode ser ajustado ao vivo', () => {
+  const gate = new LiveSignGate(2, 0.72);
+  gate.setConfidenceMin(0.5);
+  gate.push('banana', 0.6, 1000);
+  assert.equal(gate.push('banana', 0.58, 1100), 'BANANA');
+});
